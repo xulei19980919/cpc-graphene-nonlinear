@@ -1,0 +1,325 @@
+% =========================================================================
+% Straight graphene sheet at y=0, Kerr nonlinearity, 2D TE mode.
+% Dipole source excitation. Ref: Eq. (3.16)-(3.18), Eq. (4.3)-(4.5)
+% =========================================================================
+
+clc; clear; close all;
+
+%% 1. Physical constants
+epsilon_0 = 8.8541878128e-12;
+mu_0 = 4 * pi * 1e-7;
+c0 = 1 / sqrt(epsilon_0 * mu_0);
+f0 = 10e12;
+lambda0 = c0 / f0;
+fprintf('Wavelength λ0 = %.2f μm\n', lambda0*1e6);
+
+%% 2. Graphene parameters
+q = 1.6022e-19; hbar = 1.0546e-34; kB = 1.3806e-23;
+T = 300; mu_c = 1 * q; tau0 = 3e-12;
+sigma0 = (q^2 * kB * T * tau0) / (pi * hbar^2) * ...
+         (mu_c/(kB*T) + 2*log(exp(-mu_c/(kB*T)) + 1));
+chi3 = 1e-18;          % m^2/V^2
+src_amp = 1e4;
+
+%% 3. Domain
+left_p = -100e-6; right_p = 100e-6;
+bottom_p = -20e-6; top_p = 20e-6;
+epsilon_infty = 1^2;   % substrate permittivity (vacuum)
+
+%% 4. Mesh and PML
+h = 1e-6; hx = h; hy = h; mm = 20;
+dd_x = mm*hx; dd_y = mm*hy;
+left = left_p - dd_x; right = right_p + dd_x;
+bottom = bottom_p - dd_y; top = top_p + dd_y;
+Nx = round((right-left)/hx); Ny = round((top-bottom)/hy);
+Gauss_point_number = 4;
+err = 1e-7; m_pml = 4;
+sigma_max_x = -log(err)*(m_pml+1)*epsilon_0*c0/(2*dd_x);
+sigma_max_y = -log(err)*(m_pml+1)*epsilon_0*c0/(2*dd_y);
+kappa_max = 1;
+
+%% 5. Time step
+cfl_max = hx/(c0*sqrt(2));
+dt = 0.2 * cfl_max;
+T_end = 10e-12;
+nt = round(T_end/dt);
+fprintf('dt = %.2e s, nt = %d\n', dt, nt);
+
+%% 6. Load mesh (Gmsh format)
+if exist('mesh_line.m', 'file')
+    run('mesh_line.m');
+elseif exist('mesh_line.mat', 'file')
+    load('mesh_line.mat');
+else
+    error('Mesh file not found.');
+end
+[P, T, E, edge_norepeated, edge_boundary_label, ...
+ edge_interior_label, edge_interior_totalnumber, edge_directions] = process_gmsh_mesh2(msh);
+number_of_elements = size(T,2);
+number_of_edges = size(edge_norepeated,1);
+
+%% 7. Locate graphene interface at y=0
+gamma_y = 0; tol = h/20;
+GammaEdges = [];
+for e = 1:number_of_edges
+    n1 = edge_norepeated(e,1); n2 = edge_norepeated(e,2);
+    if abs(P(2,n1)-gamma_y) < tol && abs(P(2,n2)-gamma_y) < tol
+        mid_x = (P(1,n1)+P(1,n2))/2;
+        if mid_x >= left_p-tol && mid_x <= right_p+tol
+            GammaEdges = [GammaEdges, e];
+        end
+    end
+end
+number_of_gamma_edges = length(GammaEdges);
+if number_of_gamma_edges == 0; error('No graphene edge found.'); end
+
+edge_to_compressed = zeros(number_of_edges,1);
+edge_to_compressed(edge_interior_label) = 1:length(edge_interior_label);
+gamma_edge_global_dofs = edge_to_compressed(GammaEdges);
+if any(gamma_edge_global_dofs == 0)
+    valid = (gamma_edge_global_dofs ~= 0);
+    GammaEdges = GammaEdges(valid);
+    gamma_edge_global_dofs = gamma_edge_global_dofs(valid);
+    number_of_gamma_edges = length(GammaEdges);
+end
+
+L_e = zeros(number_of_gamma_edges,1);
+for i = 1:number_of_gamma_edges
+    e = GammaEdges(i);
+    n1 = edge_norepeated(e,1); n2 = edge_norepeated(e,2);
+    L_e(i) = norm(P(:,n1)-P(:,n2));
+end
+% Sort by x-coordinate
+gamma_x = zeros(number_of_gamma_edges,1);
+for i = 1:number_of_gamma_edges
+    e = GammaEdges(i);
+    n1 = edge_norepeated(e,1); n2 = edge_norepeated(e,2);
+    gamma_x(i) = (P(1,n1)+P(1,n2))/2;
+end
+[~, idx] = sort(gamma_x);
+GammaEdges = GammaEdges(idx);
+L_e = L_e(idx);
+gamma_edge_global_dofs = gamma_edge_global_dofs(idx);
+
+%% 8. Assemble matrices
+[lhsEE_all, lhsHcurlE, lhsHH] = form_mass_matrix_fast(number_of_elements, number_of_edges, P, T, E, edge_directions);
+lhsEE = lhsEE_all(edge_interior_label, edge_interior_label);
+lhsHcurlE = lhsHcurlE(edge_interior_label, :);
+
+% PML matrices for H
+lhsHsigma_x = assemble_lhs_H_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'sigma_x', P, T, number_of_elements, number_of_elements, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsHsigma_y = assemble_lhs_H_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'sigma_y', P, T, number_of_elements, number_of_elements, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_y, kappa_max, dd_y);
+lhsHkappa_x = assemble_lhs_H_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'kappa_x', P, T, number_of_elements, number_of_elements, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsHkappa_y = assemble_lhs_H_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'kappa_y', P, T, number_of_elements, number_of_elements, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_y, kappa_max, dd_y);
+
+% PML matrices for E
+lhsE_M1 = assemble_lhs_E_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'kappa_x', 'zero', 'zero', 'kappa_y', P, T, E, ...
+    3, 3, number_of_elements, number_of_edges, edge_directions, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsE_M2 = assemble_lhs_E_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'sigma_x', 'zero', 'zero', 'sigma_y', P, T, E, ...
+    3, 3, number_of_elements, number_of_edges, edge_directions, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsE_M3 = assemble_lhs_E_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'kappa_y', 'zero', 'zero', 'kappa_x', P, T, E, ...
+    3, 3, number_of_elements, number_of_edges, edge_directions, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsE_M4 = assemble_lhs_E_from_volume_integral_triangle_matrix_fast(...
+    Gauss_point_number, 'sigma_y', 'zero', 'zero', 'sigma_x', P, T, E, ...
+    3, 3, number_of_elements, number_of_edges, edge_directions, ...
+    left_p, right_p, bottom_p, top_p, sigma_max_x, kappa_max, dd_x);
+lhsE_M1 = lhsE_M1(edge_interior_label, edge_interior_label);
+lhsE_M2 = lhsE_M2(edge_interior_label, edge_interior_label);
+lhsE_M3 = lhsE_M3(edge_interior_label, edge_interior_label);
+lhsE_M4 = lhsE_M4(edge_interior_label, edge_interior_label);
+
+% Substrate permittivity (lower half-plane)
+lhsE_eps = assemble_lhs_E_epsilon(...
+    Gauss_point_number, 'epsilon', 'epsilon_zero', 'epsilon_zero', 'epsilon', P, T, E, ...
+    3, 3, number_of_elements, number_of_edges, edge_directions, ...
+    epsilon_infty, epsilon_0, left_p, right_p, bottom_p, top_p);
+lhsE_eps = lhsE_eps(edge_interior_label, edge_interior_label);
+
+% Graphene current coupling
+[lhsEJ, ~, ~] = form_J_matrices(GammaEdges, P, edge_norepeated);
+lhsEJ = lhsEJ(edge_interior_label, :);
+C = lhsEJ * spdiags(1./L_e, 0, length(L_e), length(L_e)) * lhsEJ';
+beta = sigma0 / (tau0/dt + 0.5);
+
+% Global matrix for (D_tilde, E)
+n_int = edge_interior_totalnumber;
+A11 = (1/dt)*lhsE_M1 + 1/(2*epsilon_0)*lhsE_M2;
+A12 = -(1/dt)*lhsE_eps;
+A21 = (1/dt)*lhsE_M3 + 1/(2*epsilon_0)*lhsE_M4;
+A22 = (beta/4)*C;
+M_const = [A11, A12; A21, A22];
+
+setup.type = 'nofill';
+[L_M, U_M] = ilu(M_const, setup);
+
+% H matrices
+M1 = 1/dt*lhsHkappa_x + 1/(2*epsilon_0)*lhsHsigma_x;
+M2 = 1/dt*lhsHkappa_y + 1/(2*epsilon_0)*lhsHsigma_y;
+[LM1, UM1] = ilu(M1, setup);
+[LM2, UM2] = ilu(M2, setup);
+tol_gmres = 1e-8;
+maxit_gmres = min(1000, size(M1,1));
+
+%% 9. Initialization
+E_n = zeros(n_int,1);
+D_tilde_n = zeros(n_int,1);
+J_lin_n = zeros(number_of_gamma_edges,1);
+H_n_half = zeros(number_of_elements,1);
+H_tilde_n_half = zeros(number_of_elements,1);
+alpha = (tau0/dt - 0.5)/(tau0/dt + 0.5);
+max_iter_pic = 10; tol_pic = 1e-8; omega = 0.5;
+
+%% 10. Sampling points on graphene (for recording)
+Npoints = min(100, number_of_gamma_edges);
+x_sample = linspace(left_p, right_p, Npoints);
+sample_dof = zeros(Npoints,1);
+sample_len = zeros(Npoints,1);
+sample_x = zeros(Npoints,1);
+for i = 1:Npoints
+    [~, idx_i] = min(abs(gamma_x - x_sample(i)));
+    sample_dof(i) = gamma_edge_global_dofs(idx_i);
+    sample_len(i) = L_e(idx_i);
+    sample_x(i) = gamma_x(idx_i);
+end
+E_tau_line = zeros(nt, Npoints);
+
+%% 11. Dipole source
+source_x = left_p + 4*h;
+source_y_top = 2*h;
+source_y_bottom = -2*h;
+source_elem_top = find_elements_point_all_element(P, T, source_x, source_y_top);
+source_elem_bottom = find_elements_point_all_element(P, T, source_x, source_y_bottom);
+source_elem_top = source_elem_top(1);
+source_elem_bottom = source_elem_bottom(1);
+src_func = @(t) src_amp * sin(2*pi*f0*t);
+src_top = @(t) src_func(t)/h;
+src_bottom = @(t) -src_func(t)/h;
+
+%% 12. Monitor point (origin)
+monitor_edge = [];
+min_dist = inf;
+for i = 1:length(edge_interior_label)
+    e = edge_interior_label(i);
+    n1 = edge_norepeated(e,1); n2 = edge_norepeated(e,2);
+    if abs(P(2,n1)-P(2,n2)) > 1e-12; continue; end
+    mid = (P(:,n1)+P(:,n2))/2;
+    dist = norm(mid - [0;0]);
+    if dist < min_dist
+        min_dist = dist;
+        monitor_edge = i;
+    end
+end
+monitor_data_E = zeros(nt,1);
+
+%% 13. Time loop
+fprintf('Time loop started.\n');
+for n = 1:nt
+    current_time = dt*n;
+    
+    % H_tilde update
+    F1 = 1/dt*lhsHkappa_x*H_tilde_n_half - 1/(2*epsilon_0)*lhsHsigma_x*H_tilde_n_half ...
+         - 1/mu_0*lhsHcurlE'*E_n;
+    [H_tilde_np1_half, flag] = gmres(M1, F1, [], tol_gmres, maxit_gmres, LM1, UM1);
+    
+    % H update with dipole source
+    Ks = zeros(number_of_elements,1);
+    Ks(source_elem_top) = src_top(current_time);
+    Ks(source_elem_bottom) = src_bottom(current_time);
+    F2 = 1/dt*lhsHkappa_y*H_n_half - 1/(2*epsilon_0)*lhsHsigma_y*H_n_half ...
+         + 1/dt*lhsHH*(H_tilde_np1_half - H_tilde_n_half) - 1/mu_0*lhsHH*Ks;
+    [H_np1_half, flag] = gmres(M2, F2, [], tol_gmres, maxit_gmres, LM2, UM2);
+    
+    % Linear RHS
+    E_tau_phys_old = E_n(gamma_edge_global_dofs) ./ L_e;
+    b1 = (1/dt*lhsE_M1 - 1/(2*epsilon_0)*lhsE_M2)*D_tilde_n - (1/dt)*lhsE_eps*E_n;
+    b2 = (1/dt*lhsE_M3 - 1/(2*epsilon_0)*lhsE_M4)*D_tilde_n + lhsHcurlE*H_np1_half ...
+         - ((1+alpha)/2)*(lhsEJ*J_lin_n) - (beta/4)*(lhsEJ*E_tau_phys_old);
+    
+    % Picard iteration for E (Eq. 4.3)
+    if chi3 == 0
+        b = [b1; b2];
+        [X, flag] = gmres(M_const, b, [], tol_gmres, maxit_gmres, L_M, U_M);
+        E_np1 = X(n_int+1:end);
+        D_tilde_np1 = X(1:n_int);
+    else
+        E_k = E_n; D_tilde_k = D_tilde_n;
+        E_n_phys = E_n(gamma_edge_global_dofs) ./ L_e;
+        for iter = 1:max_iter_pic
+            E_k_phys = E_k(gamma_edge_global_dofs) ./ L_e;
+            % Eq. (4.3): N = (E_k^2+E_n^2)(E_k-E_n) + 0.5*(E_k^2+E_n^2)(E_k-E_n)
+            N_phys = (E_k_phys.*E_k_phys + E_n_phys.*E_n_phys) .* (E_k_phys - E_n_phys) ...
+                   + 0.5 * (E_k_phys.^2 + E_n_phys.^2) .* (E_k_phys - E_n_phys);
+            N_vec = zeros(n_int,1);
+            for i = 1:number_of_gamma_edges
+                idx = edge_to_compressed(GammaEdges(i));
+                if idx == 0; continue; end
+                N_vec(idx) = N_vec(idx) + (epsilon_0*chi3/dt) * N_phys(i);
+            end
+            b = [b1; b2 - N_vec];
+            [X, flag] = gmres(M_const, b, [], tol_gmres, maxit_gmres, L_M, U_M);
+            E_new = X(n_int+1:end);
+            D_tilde_new = X(1:n_int);
+            E_k = (1-omega)*E_k + omega*E_new;
+            D_tilde_k = (1-omega)*D_tilde_k + omega*D_tilde_new;
+            if norm(E_new - E_k) < tol_pic && norm(D_tilde_new - D_tilde_k) < tol_pic
+                break;
+            end
+        end
+        E_np1 = E_k;
+        D_tilde_np1 = D_tilde_k;
+    end
+    
+    % Update linear current
+    E_tau_phys_new = E_np1(gamma_edge_global_dofs) ./ L_e;
+    J_lin_np1 = alpha * J_lin_n + beta * (E_tau_phys_new + E_tau_phys_old) / 2;
+    
+    % Roll variables
+    E_n = E_np1;
+    D_tilde_n = D_tilde_np1;
+    J_lin_n = J_lin_np1;
+    H_n_half = H_np1_half;
+    H_tilde_n_half = H_tilde_np1_half;
+    
+    % Record
+    monitor_data_E(n) = E_n(monitor_edge) / hx;
+    for i = 1:Npoints
+        dof = sample_dof(i);
+        if dof > 0
+            E_tau_line(n,i) = E_n(dof) / sample_len(i);
+        end
+    end
+    
+    if mod(n, 100) == 0
+        fprintf('Step %d: maxE=%.2e\n', n, max(abs(E_n)));
+    end
+end
+
+%% 14. Post-processing
+time = (0:nt-1)*dt;
+figure('Color','w');
+plot(time*1e12, monitor_data_E, 'b-');
+xlabel('Time (ps)'); ylabel('E (V/m)'); title('E at (0,0)'); grid on;
+saveas(gcf, 'monitor_E.png');
+
+figure('Color','w');
+imagesc(time*1e12, sample_x*1e6, E_tau_line');
+set(gca, 'YDir', 'normal');
+xlabel('Time (ps)'); ylabel('x (μm)');
+title('E_\tau along graphene (y=0)'); colorbar; colormap(jet);
+saveas(gcf, 'graphene_xt.png');
+
+fprintf('Done.\n');
